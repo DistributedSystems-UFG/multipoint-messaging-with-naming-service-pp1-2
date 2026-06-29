@@ -10,8 +10,6 @@ import json
 
 NAME_SERVER_ADDR = "100.27.92.54"
 NAME_SERVER_PORT = 18861
-
-COMPARISON_SERVER_ADDR = "100.27.92.54"
 COMPARISON_SERVER_PORT = 18862
 
 BASE_PEER_PORT = 18890  # BASE_PEER_PORT + peer id
@@ -31,11 +29,9 @@ class MyPeer(rpyc.Service):
         if local:
             self.ns_addr = "localhost"
             self.address = "localhost"
-            self.cs_addr = "localhost"
         else:
             self.address = requests.get("https://api.ipify.org").content.decode("utf8")
             self.ns_addr = NAME_SERVER_ADDR
-            self.cs_addr = COMPARISON_SERVER_ADDR
         print(f"{self.name}: iniciando")
 
         self.t = threading.Thread(target=self.main)
@@ -44,6 +40,7 @@ class MyPeer(rpyc.Service):
     def main(self):
         self.connect_to_name_server()
         self.bind_myself_on_name_server()
+        self.register_myself_on_name_server()
         self.loop()
 
     def loop(self):
@@ -105,7 +102,7 @@ class MyPeer(rpyc.Service):
             self.start_event.set()
 
     def broadcast_message(self, message):
-        print(f"{self.name}: broadcast {message}")
+        # print(f"{self.name}: broadcast {message}")
         for conn in self.peers_conn.values():
             conn.root.receive_message(message)
 
@@ -120,23 +117,29 @@ class MyPeer(rpyc.Service):
         self.ns = rpyc.connect(self.ns_addr, NAME_SERVER_PORT)
 
     def connect_to_comparison_server(self):
+        endpoint = self.ns.root.lookup("comparison_server")
         print(
-            f"{self.name}: conectando no comparison_server em {self.cs_addr},{COMPARISON_SERVER_PORT}"
+            f"{self.name}: conectando no comparison_server em {endpoint[0]},{endpoint[1]}"
         )
-        self.cs = rpyc.connect(self.cs_addr, COMPARISON_SERVER_PORT)
+        print("endpoing: ", endpoint)
+        self.cs = rpyc.connect(endpoint[0], endpoint[1])
 
     def send_log_to_server(self):
         print(f"{self.name}: enviando log para o server")
         log = json.dumps(self.log)
+        assert self.cs is not None
         self.cs.root.receive_log(log)
 
     def bind_myself_on_name_server(self):
         print(f"{self.name}: fazendo binding no name_server")
         self.ns.root.bind(self.name, (self.address, self.port))
 
+    def register_myself_on_name_server(self):
+        self.ns.root.register(self.name, "peer")
+
     def update_peer_list(self):
         print(f"{self.name}: obtendo lista de pares")
-        self.peers_info = json.loads(self.ns.root.discover(None))
+        self.peers_info = json.loads(self.ns.root.discover("peer"))
 
     def connect_to_all_peers(self):
         self.update_peer_list()
@@ -144,35 +147,45 @@ class MyPeer(rpyc.Service):
         self.peers_conn = {}
         for peer, endpoint in self.peers_info.items():
             conn = rpyc.connect(endpoint[0], endpoint[1])
-            print(f"{self.name}: conectando com {peer}")
+            # print(f"{self.name}: conectando com {peer}")
             self.peers_conn[peer] = conn
 
 
 class MyNameServer(rpyc.Service):
     def __init__(self) -> None:
         print("name_server: iniciando")
-        self.peers = {}  # {nome: ("addr", port)}
+        self.peer_by_name = {}  # {nome: ("addr", port)}
+        self.peer_by_type = {}  # {type: {nome: ("addr", port)}}
 
     def exposed_bind(self, name, address):
         """cria um registro nome-endereço; retorna o status (ok ou erro)"""
-        self.peers[name] = address
+        self.peer_by_name[name] = address
         print(f"name_serer: {name} registrado como {address}")
 
     def exposed_lookup(self, name):
         """retorna o endereço associado ao nome (ou um erro, caso o nome não exista)"""
-        pass
+        return self.peer_by_name[name]
 
     def exposed_unbind(self, name):
         """remove um nome (e o registro associado)"""
-        pass
+        if name in self.peer_by_name:
+            del self.peer_by_name[name]
+        for peers in self.peer_by_type.values():
+            if name in peers:
+                del peers[name]
 
-    def exposed_register(self, name, type):
+    def exposed_register(self, name, peer_type):
         """associa um tipo a um nome já registrado (bind) anteriormente; retorna um erro se nome não existir"""
-        pass
+        if name not in self.peer_by_name.keys():
+            return "erro"
+        addr = self.peer_by_name[name]
+        if peer_type not in self.peer_by_type.keys():
+            self.peer_by_type[peer_type] = {}
+        self.peer_by_type[peer_type][name] = addr
 
     def exposed_discover(self, type):
         """retorna uma lista com todos os processos (nome e endereço) do tipo indicado"""
-        return json.dumps(self.peers)
+        return json.dumps(self.peer_by_type[type])
 
 
 class MyComparisonServer(rpyc.Service):
@@ -180,6 +193,7 @@ class MyComparisonServer(rpyc.Service):
         print("comparison_server: iniciando")
         self.lock = threading.Lock()
         self.event = threading.Event()
+        self.port = COMPARISON_SERVER_PORT
         if local:
             self.ns_addr = "localhost"
             self.address = "localhost"
@@ -191,6 +205,7 @@ class MyComparisonServer(rpyc.Service):
 
     def main(self):
         self.connect_to_name_server()
+        self.bind_myself_on_name_server()
         self.connect_to_all_peers()
         self.loop()
 
@@ -206,6 +221,10 @@ class MyComparisonServer(rpyc.Service):
             self.compare_logs()
             self.event.clear()
             self.event.wait()
+
+    def bind_myself_on_name_server(self):
+        print("comparison_server: fazendo binding no name_server")
+        self.ns.root.bind("comparison_server", (self.address, self.port))
 
     def send_start_signal(self, n_messages):
         print(
@@ -230,7 +249,7 @@ class MyComparisonServer(rpyc.Service):
 
     def update_peer_list(self):
         print("comparison_server: obtendo lista de pares")
-        self.peers_info = json.loads(self.ns.root.discover(None))
+        self.peers_info = json.loads(self.ns.root.discover("peer"))
 
     def connect_to_all_peers(self):
         self.update_peer_list()
